@@ -2,13 +2,15 @@
 """Offline, minimal-footprint voice dictation toggle engine for Wayland.
 
 Workflow:
-1. First invocation acquires ``/tmp/wayland-whisper.pid``, captures 16 kHz mono
-   audio via PortAudio (``sounddevice``), and shows a synchronous GNOME/Wayland
-   ``"Listening..."`` notification.
+1. First invocation acquires a ``0600`` PID lockfile in ``$XDG_RUNTIME_DIR``
+   (falling back to ``/tmp/wayland-whisper-<uid>.pid`` when unset), captures
+   16 kHz mono audio via PortAudio (``sounddevice``), and shows a synchronous
+   GNOME/Wayland ``"Listening..."`` notification.
 2. Second invocation detects the running PID, validates it, sends ``SIGUSR1``,
    and exits immediately.
 3. The first process handles ``SIGUSR1``, stops recording cleanly, writes an
-   ephemeral ``0600`` WAV file in ``/tmp``, transcribes offline with
+   ephemeral ``0600`` WAV file in ``$XDG_RUNTIME_DIR`` (RAM-backed ``tmpfs`` when
+   available, falling back to ``/tmp``), transcribes offline with
    ``faster-whisper``, copies UTF-8 text to the Wayland clipboard via
    ``wl-copy``, removes temporary files, and updates the notification banner.
 """
@@ -38,14 +40,13 @@ import sounddevice as sd
 SAMPLE_RATE = 16000
 CHANNELS = 1
 MIN_AUDIO_SECONDS = 0.1
-PID_FILE = Path("/tmp/wayland-whisper.pid")
 NOTIFY_APP_NAME = "Wayland Whisper"
 NOTIFY_SYNC_HINT = "string:x-canonical-private-synchronous:wayland-whisper"
 SUBPROCESS_TIMEOUT_SECONDS = 5
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "model_size": "small",
-    "language": "tr",
+    "language": "auto",
     "device": "cpu",
     "compute_type": "int8",
 }
@@ -92,6 +93,30 @@ def get_config_path(override: Path | None = None) -> Path:
     xdg_config = os.environ.get("XDG_CONFIG_HOME", "").strip()
     base_dir = Path(xdg_config).expanduser() if xdg_config else (Path.home() / ".config")
     return base_dir / "wayland-whisper" / "config.json"
+
+
+def _valid_xdg_runtime_dir() -> Path | None:
+    """Return a writable ``XDG_RUNTIME_DIR`` path if set and accessible, else None."""
+    raw = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser()
+    if candidate.is_dir() and os.access(candidate, os.W_OK | os.X_OK):
+        return candidate
+    return None
+
+
+def get_runtime_dir() -> Path:
+    """Return ``XDG_RUNTIME_DIR`` when writable (RAM ``tmpfs``), else ``/tmp``."""
+    return _valid_xdg_runtime_dir() or Path("/tmp")
+
+
+def get_pid_file() -> Path:
+    """Return the PID lockfile path in ``XDG_RUNTIME_DIR`` or per-UID ``/tmp`` fallback."""
+    runtime_dir = _valid_xdg_runtime_dir()
+    if runtime_dir is not None and runtime_dir != Path("/tmp"):
+        return runtime_dir / "wayland-whisper.pid"
+    return Path(f"/tmp/wayland-whisper-{os.getuid()}.pid")
 
 
 def _require_non_empty_str(data: dict[str, Any], key: str) -> str:
@@ -254,60 +279,62 @@ def _is_dictation_process(pid: int) -> bool:
     return any("dictate.py" in arg for arg in args)
 
 
-def signal_running_instance(pid_file: Path = PID_FILE) -> bool:
+def signal_running_instance(pid_file: Path | None = None) -> bool:
     """If an active dictation process holds ``pid_file``, send ``SIGUSR1`` and return True.
 
     Stale or invalid PID files (e.g., after a crash or PID reuse) are cleaned up
     automatically and return False so a fresh recording can start.
     """
-    if pid_file.is_symlink():
-        logger.warning("Removing unexpected symlink at PID file path %s", pid_file)
-        pid_file.unlink(missing_ok=True)
+    resolved = pid_file if pid_file is not None else get_pid_file()
+    if resolved.is_symlink():
+        logger.warning("Removing unexpected symlink at PID file path %s", resolved)
+        resolved.unlink(missing_ok=True)
         return False
 
-    raw_pid = _read_pid_file_no_follow(pid_file)
+    raw_pid = _read_pid_file_no_follow(resolved)
     if raw_pid is None:
         return False
 
     # Close the tiny race window between O_CREAT|O_EXCL and writing the PID bytes.
     if not raw_pid:
         time.sleep(0.05)
-        raw_pid = _read_pid_file_no_follow(pid_file)
+        raw_pid = _read_pid_file_no_follow(resolved)
         if not raw_pid:
-            logger.warning("Cleaning up empty stale PID file %s", pid_file)
-            pid_file.unlink(missing_ok=True)
+            logger.warning("Cleaning up empty stale PID file %s", resolved)
+            resolved.unlink(missing_ok=True)
             return False
 
     try:
         pid = int(raw_pid)
     except ValueError:
-        logger.warning("Cleaning up corrupt PID file %s", pid_file)
-        pid_file.unlink(missing_ok=True)
+        logger.warning("Cleaning up corrupt PID file %s", resolved)
+        resolved.unlink(missing_ok=True)
         return False
 
     if not _is_dictation_process(pid):
-        logger.info("Removing stale PID file %s (PID %d is not active)", pid_file, pid)
-        pid_file.unlink(missing_ok=True)
+        logger.info("Removing stale PID file %s (PID %d is not active)", resolved, pid)
+        resolved.unlink(missing_ok=True)
         return False
 
     try:
         os.kill(pid, signal.SIGUSR1)
     except ProcessLookupError:
         logger.info("Process %d exited before SIGUSR1 delivery; cleaning up PID file.", pid)
-        pid_file.unlink(missing_ok=True)
+        resolved.unlink(missing_ok=True)
         return False
 
     logger.info("Sent SIGUSR1 to active dictation process (PID %d)", pid)
     return True
 
 
-def acquire_pid_lock(pid_file: Path = PID_FILE) -> None:
+def acquire_pid_lock(pid_file: Path | None = None) -> None:
     """Atomically create a ``0600`` PID lockfile without following symlinks."""
+    resolved = pid_file if pid_file is not None else get_pid_file()
     flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(str(pid_file), flags, 0o600)
+        fd = os.open(str(resolved), flags, 0o600)
     except FileExistsError as exc:
-        raise LockExistsError(f"PID lockfile already exists at {pid_file}") from exc
+        raise LockExistsError(f"PID lockfile already exists at {resolved}") from exc
 
     try:
         payload = f"{os.getpid()}\n".encode("ascii")
@@ -315,22 +342,23 @@ def acquire_pid_lock(pid_file: Path = PID_FILE) -> None:
     finally:
         os.close(fd)
 
-    logger.debug("Acquired PID lockfile %s (PID %d)", pid_file, os.getpid())
+    logger.debug("Acquired PID lockfile %s (PID %d)", resolved, os.getpid())
 
 
-def release_pid_lock(pid_file: Path = PID_FILE) -> None:
+def release_pid_lock(pid_file: Path | None = None) -> None:
     """Remove ``pid_file`` only if it is owned by the current process."""
-    if pid_file.is_symlink():
+    resolved = pid_file if pid_file is not None else get_pid_file()
+    if resolved.is_symlink():
         return
 
     try:
-        raw_pid = _read_pid_file_no_follow(pid_file)
+        raw_pid = _read_pid_file_no_follow(resolved)
     except RuntimeError:
         return
 
     if raw_pid == str(os.getpid()):
-        pid_file.unlink(missing_ok=True)
-        logger.debug("Released PID lockfile %s", pid_file)
+        resolved.unlink(missing_ok=True)
+        logger.debug("Released PID lockfile %s", resolved)
 
 
 def register_signal_handlers(state: RecorderState) -> None:
@@ -400,12 +428,13 @@ def record_audio(state: RecorderState) -> np.ndarray | None:
     return audio
 
 
-def write_temp_wav(audio: np.ndarray) -> Path:
-    """Write ``int16`` PCM audio to a private ``0600`` temporary WAV in ``/tmp``."""
+def write_temp_wav(audio: np.ndarray, runtime_dir: Path | None = None) -> Path:
+    """Write ``int16`` PCM audio to a private ``0600`` WAV in ``runtime_dir``."""
+    target_dir = runtime_dir if runtime_dir is not None else get_runtime_dir()
     with tempfile.NamedTemporaryFile(
         prefix="wayland-whisper-",
         suffix=".wav",
-        dir="/tmp",
+        dir=str(target_dir),
         delete=False,
     ) as tmp:
         wav_path = Path(tmp.name)
@@ -484,10 +513,11 @@ def transcribe_audio(wav_path: Path, config: DictationConfig) -> str:
 
 def run_dictation(
     config_path: Path | None = None,
-    pid_file: Path = PID_FILE,
+    pid_file: Path | None = None,
 ) -> int:
     """Execute one toggle action: signal an active recorder or record & transcribe."""
-    if signal_running_instance(pid_file):
+    resolved_pid_file = pid_file if pid_file is not None else get_pid_file()
+    if signal_running_instance(resolved_pid_file):
         return 0
 
     if shutil.which("wl-copy") is None:
@@ -508,11 +538,11 @@ def run_dictation(
     register_signal_handlers(state)
 
     try:
-        acquire_pid_lock(pid_file)
+        acquire_pid_lock(resolved_pid_file)
     except LockExistsError:
-        if signal_running_instance(pid_file):
+        if signal_running_instance(resolved_pid_file):
             return 0
-        message = f"Unable to acquire dictation lock at {pid_file}."
+        message = f"Unable to acquire dictation lock at {resolved_pid_file}."
         logger.error(message)
         send_notification("Dictation Error", message, urgency="critical", icon="dialog-error")
         return 1
@@ -570,7 +600,7 @@ def run_dictation(
     finally:
         if wav_path is not None:
             wav_path.unlink(missing_ok=True)
-        release_pid_lock(pid_file)
+        release_pid_lock(resolved_pid_file)
 
 
 def run_environment_check(config_path: Path | None = None) -> int:
@@ -582,6 +612,7 @@ def run_environment_check(config_path: Path | None = None) -> int:
     print(f"Python:      {sys.version.split()[0]} ({sys.executable})")
     print(f"wl-copy:     {wl_copy_path or 'MISSING'}")
     print(f"notify-send: {notify_path or 'MISSING (notifications disabled)'}")
+    print(f"Runtime dir: {get_runtime_dir()} (pid={get_pid_file()})")
 
     if not wl_copy_path:
         errors.append("Missing required 'wl-copy' binary (install wl-clipboard).")
