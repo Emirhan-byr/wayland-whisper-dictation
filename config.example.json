@@ -1,0 +1,12 @@
+{
+  "_documentation": {
+    "model_size": "Whisper model size (tiny, base, small, medium, large-v3, distil-large-v3) or local CTranslate2 directory path. Default: small",
+    "language": "ISO-639-1 language code (e.g. 'tr', 'en') or null / 'auto' for automatic language detection. Default: tr",
+    "device": "Compute device: 'cpu', 'cuda', or 'auto'. Default: cpu",
+    "compute_type": "Quantization type: 'int8' (recommended for CPU), 'float16' (CUDA), 'int8_float16', or 'float32'. Default: int8"
+  },
+  "model_size": "small",
+  "language": "tr",
+  "device": "cpu",
+  "compute_type": "int8"
+}
