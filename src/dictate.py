@@ -416,9 +416,39 @@ def write_temp_wav(audio: np.ndarray) -> Path:
     return wav_path
 
 
+def load_wav_as_float32(wav_path: Path) -> np.ndarray:
+    """Decode a 16 kHz WAV file into a normalized 1D ``float32`` array via SciPy.
+
+    Reading PCM directly with SciPy avoids ``faster_whisper.audio.decode_audio``
+    and ``PyAV`` (``av.open``), preventing version-specific ``PyAV`` errors.
+    """
+    sample_rate, data = wavfile.read(str(wav_path))
+    if sample_rate != SAMPLE_RATE:
+        raise ValueError(
+            f"Unexpected WAV sample rate {sample_rate} Hz (expected {SAMPLE_RATE} Hz)."
+        )
+
+    if data.dtype == np.int16:
+        audio = data.astype(np.float32) / np.float32(32768.0)
+    elif np.issubdtype(data.dtype, np.floating):
+        audio = data.astype(np.float32, copy=False)
+    elif np.issubdtype(data.dtype, np.signedinteger):
+        scale = np.float32(abs(np.iinfo(data.dtype).min))
+        audio = data.astype(np.float32) / scale
+    else:
+        raise ValueError(f"Unsupported WAV PCM sample format: {data.dtype}")
+
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1, dtype=np.float32)
+
+    return np.ascontiguousarray(audio.reshape(-1), dtype=np.float32)
+
+
 def transcribe_audio(wav_path: Path, config: DictationConfig) -> str:
-    """Run offline Whisper transcription with Silero VAD filtering."""
+    """Run offline Whisper transcription on a SciPy-decoded float32 waveform."""
     start_time = time.monotonic()
+    # Decode WAV directly via SciPy so faster-whisper skips PyAV (av.open).
+    audio = load_wav_as_float32(wav_path)
     logger.info(
         "Loading Whisper model '%s' (device=%s, compute_type=%s, language=%s)...",
         config.model_size,
@@ -432,7 +462,7 @@ def transcribe_audio(wav_path: Path, config: DictationConfig) -> str:
         compute_type=config.compute_type,
     )
     segments, info = model.transcribe(
-        str(wav_path),
+        audio,
         language=config.language,
         beam_size=5,
         vad_filter=True,
