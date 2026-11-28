@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -67,7 +68,7 @@ class TranscribeAudioTests(unittest.TestCase):
                 device="cpu",
                 compute_type="int8",
             )
-            with mock.patch.object(dictate, "WhisperModel", FakeWhisperModel):
+            with mock.patch("faster_whisper.WhisperModel", FakeWhisperModel):
                 transcript = dictate.transcribe_audio(wav_path, config)
         finally:
             wav_path.unlink(missing_ok=True)
@@ -106,7 +107,7 @@ class TranscribeAudioTests(unittest.TestCase):
                 device="cpu",
                 compute_type="int8",
             )
-            with mock.patch.object(dictate, "WhisperModel") as model_cls:
+            with mock.patch("faster_whisper.WhisperModel") as model_cls:
                 with self.assertRaises(ValueError):
                     dictate.transcribe_audio(wav_path, config)
                 model_cls.assert_not_called()
@@ -183,9 +184,8 @@ class RuntimeAndConfigTests(unittest.TestCase):
         samples = np.zeros(1600, dtype=np.int16)
         with tempfile.TemporaryDirectory() as tmpdir:
             runtime_path = Path(tmpdir)
-            with mock.patch.object(
-                dictate.wavfile,
-                "write",
+            with mock.patch(
+                "scipy.io.wavfile.write",
                 side_effect=OSError("disk full"),
             ):
                 with self.assertRaises(OSError):
@@ -212,9 +212,8 @@ class RuntimeAndConfigTests(unittest.TestCase):
                     "which",
                     side_effect=lambda name: f"/usr/bin/{name}",
                 ),
-                mock.patch.object(
-                    dictate.sd,
-                    "query_devices",
+                mock.patch(
+                    "sounddevice.query_devices",
                     return_value=[{"max_input_channels": 2}],
                 ),
             ):
@@ -227,6 +226,64 @@ class RuntimeAndConfigTests(unittest.TestCase):
                     clear=True,
                 ):
                     self.assertEqual(dictate.run_environment_check(), 0)
+
+    def test_import_does_not_load_heavy_dependencies(self) -> None:
+        """Importing dictate keeps faster_whisper, numpy, scipy, and sounddevice unloaded."""
+        probe = (
+            "import sys; "
+            f"sys.path.insert(0, {str(SRC_DIR)!r}); "
+            "import dictate; "
+            "heavy = ('faster_whisper', 'numpy', 'scipy', 'sounddevice'); "
+            "loaded = [m for m in heavy if m in sys.modules]; "
+            "assert not loaded, f'Unexpected heavy imports: {loaded}'"
+        )
+        result = subprocess.run(
+            [sys.executable, "-c", probe],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+
+    def test_is_dictation_process_requires_python_and_exact_script_name(self) -> None:
+        """Accept only a Python executable running dictate.py, rejecting editors and -c."""
+        cases = [
+            (b"/home/user/.venv/bin/python\x00/home/user/src/dictate.py\x00", True),
+            (b"/usr/bin/vim\x00src/dictate.py\x00", False),
+            (b"/usr/bin/python3\x00-m\x00http.server\x00", False),
+            (b"/usr/bin/python3\x00-c\x00print('dictate.py')\x00", False),
+            (b"", False),
+        ]
+        for raw_cmdline, expected in cases:
+            with (
+                self.subTest(cmdline=raw_cmdline),
+                mock.patch.object(dictate.os, "kill"),
+                mock.patch.object(Path, "read_bytes", return_value=raw_cmdline),
+            ):
+                self.assertIs(dictate._is_dictation_process(12345), expected)
+
+    def test_run_dictation_fails_fast_without_wayland_display(self) -> None:
+        """Abort before recording or creating a lockfile when WAYLAND_DISPLAY is unset."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pid_file = Path(tmpdir) / "wayland-whisper.pid"
+            cleaned_env = {k: v for k, v in os.environ.items() if k != "WAYLAND_DISPLAY"}
+            notifications: list[str] = []
+
+            with (
+                mock.patch.dict(os.environ, cleaned_env, clear=True),
+                mock.patch.object(
+                    dictate,
+                    "send_notification",
+                    side_effect=lambda summary, *a, **kw: notifications.append(summary),
+                ),
+                mock.patch.object(dictate, "record_audio") as mock_record,
+            ):
+                rc = dictate.run_dictation(pid_file=pid_file)
+
+            self.assertEqual(rc, 1)
+            self.assertEqual(notifications, ["Dictation Error"])
+            mock_record.assert_not_called()
+            self.assertFalse(pid_file.exists())
 
 
 if __name__ == "__main__":

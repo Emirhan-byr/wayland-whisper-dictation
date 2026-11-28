@@ -30,12 +30,11 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from faster_whisper import WhisperModel
-import numpy as np
-from scipy.io import wavfile
-import sounddevice as sd
+if TYPE_CHECKING:
+    import numpy as np
+    import sounddevice as sd
 
 SAMPLE_RATE = 16000
 CHANNELS = 1
@@ -276,7 +275,11 @@ def _is_dictation_process(pid: int) -> bool:
         return False
 
     args = [arg for arg in raw_cmdline.decode("utf-8", errors="replace").split("\0") if arg]
-    return any("dictate.py" in arg for arg in args)
+    if len(args) < 2:
+        return False
+    is_python = "python" in Path(args[0]).name.lower()
+    has_script = any(Path(arg).name == "dictate.py" for arg in args[1:])
+    return is_python and has_script
 
 
 def signal_running_instance(pid_file: Path | None = None) -> bool:
@@ -377,6 +380,9 @@ def register_signal_handlers(state: RecorderState) -> None:
 
 def record_audio(state: RecorderState) -> np.ndarray | None:
     """Capture 16 kHz mono ``int16`` audio until ``SIGUSR1`` or termination signal."""
+    import numpy as np
+    import sounddevice as sd
+
     audio_queue: queue.SimpleQueue[np.ndarray] = queue.SimpleQueue()
     status_flags: list[str] = []
 
@@ -430,6 +436,8 @@ def record_audio(state: RecorderState) -> np.ndarray | None:
 
 def write_temp_wav(audio: np.ndarray, runtime_dir: Path | None = None) -> Path:
     """Write ``int16`` PCM audio to a private ``0600`` WAV in ``runtime_dir``."""
+    from scipy.io import wavfile
+
     target_dir = runtime_dir if runtime_dir is not None else get_runtime_dir()
     with tempfile.NamedTemporaryFile(
         prefix="wayland-whisper-",
@@ -456,6 +464,9 @@ def load_wav_as_float32(wav_path: Path) -> np.ndarray:
     Reading PCM directly with SciPy avoids ``faster_whisper.audio.decode_audio``
     and ``PyAV`` (``av.open``), preventing version-specific ``PyAV`` errors.
     """
+    import numpy as np
+    from scipy.io import wavfile
+
     sample_rate, data = wavfile.read(str(wav_path))
     if sample_rate != SAMPLE_RATE:
         raise ValueError(
@@ -483,6 +494,8 @@ def transcribe_audio(wav_path: Path, config: DictationConfig) -> str:
     start_time = time.monotonic()
     # Decode WAV directly via SciPy so faster-whisper skips PyAV (av.open).
     audio = load_wav_as_float32(wav_path)
+    from faster_whisper import WhisperModel
+
     logger.info(
         "Loading Whisper model '%s' (device=%s, compute_type=%s, language=%s)...",
         config.model_size,
@@ -524,6 +537,15 @@ def run_dictation(
     resolved_pid_file = pid_file if pid_file is not None else get_pid_file()
     if signal_running_instance(resolved_pid_file):
         return 0
+
+    if not os.environ.get("WAYLAND_DISPLAY", "").strip():
+        message = (
+            "No active Wayland display session (WAYLAND_DISPLAY is unset). "
+            "wl-copy requires Wayland."
+        )
+        logger.error(message)
+        send_notification("Dictation Error", message, urgency="critical", icon="dialog-error")
+        return 1
 
     if shutil.which("wl-copy") is None:
         message = "Required binary 'wl-copy' was not found. Install wl-clipboard."
@@ -643,6 +665,8 @@ def run_environment_check(config_path: Path | None = None) -> int:
         errors.append(f"Configuration error: {exc}")
 
     try:
+        import sounddevice as sd
+
         devices = sd.query_devices()
         input_devices = [dev for dev in devices if int(dev.get("max_input_channels", 0)) > 0]
         print(f"Audio:       {len(input_devices)} input device(s) available via PortAudio")
