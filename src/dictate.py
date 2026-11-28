@@ -19,6 +19,7 @@ Workflow:
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import logging
@@ -396,8 +397,15 @@ def register_signal_handlers(state: RecorderState) -> None:
     signal.signal(signal.SIGTERM, _handle_abort)
 
 
-def record_audio(state: RecorderState) -> np.ndarray | None:
-    """Capture 16 kHz mono ``int16`` audio until ``SIGUSR1`` or termination signal."""
+def record_audio(
+    state: RecorderState,
+    on_ready: Callable[[], None] | None = None,
+) -> np.ndarray | None:
+    """Capture 16 kHz mono ``int16`` audio until ``SIGUSR1`` or termination signal.
+
+    If provided, ``on_ready`` is invoked immediately after ``sd.InputStream`` is
+    opened and before entering the capture loop.
+    """
     import numpy as np
     import sounddevice as sd
 
@@ -422,6 +430,8 @@ def record_audio(state: RecorderState) -> np.ndarray | None:
         dtype="int16",
         callback=_callback,
     ):
+        if on_ready is not None:
+            on_ready()
         while not state.stop_requested and not state.abort_requested:
             time.sleep(0.05)
 
@@ -609,9 +619,15 @@ class _ModelPreloader:
         finally:
             self._done.set()
 
-    def wait(self) -> Any:
-        """Block until preloading finishes, re-raising any loading exception."""
-        self._done.wait()
+    def wait(self, abort_check: Callable[[], bool] | None = None) -> Any:
+        """Block until preloading finishes, or return ``None`` if aborted."""
+        while True:
+            if abort_check is not None and abort_check():
+                return None
+            if self._done.wait(timeout=0.1):
+                break
+        if abort_check is not None and abort_check():
+            return None
         self._thread.join()
         if self._error is not None:
             raise self._error
@@ -706,14 +722,18 @@ def run_dictation(
         return 1
 
     wav_path: Path | None = None
+    preloader: _ModelPreloader | None = None
     try:
-        send_notification(
-            "Listening...",
-            "Press shortcut again to stop and transcribe.",
-            icon="audio-input-microphone",
-        )
-        preloader = start_model_preload(config)
-        audio = record_audio(state)
+        def _on_audio_ready() -> None:
+            nonlocal preloader
+            send_notification(
+                "Listening...",
+                "Press shortcut again to stop and transcribe.",
+                icon="audio-input-microphone",
+            )
+            preloader = start_model_preload(config)
+
+        audio = record_audio(state, on_ready=_on_audio_ready)
 
         if state.abort_requested:
             logger.info("Dictation cancelled by termination signal.")
@@ -734,7 +754,14 @@ def run_dictation(
             f"Running offline Whisper ({config.model_size})...",
             icon="system-run",
         )
-        model = preloader.wait()
+        model = (
+            preloader.wait(abort_check=lambda: state.abort_requested)
+            if preloader is not None
+            else None
+        )
+        if state.abort_requested:
+            logger.info("Dictation cancelled by termination signal.")
+            return 0
         transcript = transcribe_audio(wav_path, config, model=model)
 
         if not transcript:
