@@ -102,12 +102,12 @@ After running `./install.sh`:
 2. Click **+** (Add Shortcut).
 3. Set:
    - **Name:** `Wayland Whisper Dictation`
-   - **Command:** `<repo-path>/.venv/bin/python <repo-path>/src/dictate.py` *(copy the exact path printed by `./install.sh`)*
-   - **Shortcut:** Choose a convenient binding such as `Super+D` or `Ctrl+Alt+Space`.
+   - **Command:** `"<repo-path>/.venv/bin/python" "<repo-path>/src/dictate.py"` *(copy the exact quoted command printed by `./install.sh`)*
+   - **Shortcut:** Choose a convenient binding such as `F9`, `Super+Alt+D`, or `Ctrl+Alt+Space` (avoid `Super+D`, which conflicts with GNOME/Ubuntu's Show Desktop shortcut).
 
 > **Tip for Sway / Hyprland users:** You can bind the exact same command directly in your compositor config:
-> - **Sway:** `bindsym $mod+d exec /path/to/wayland-whisper-dictation/.venv/bin/python /path/to/wayland-whisper-dictation/src/dictate.py`
-> - **Hyprland:** `bind = $mainMod, D, exec, /path/to/wayland-whisper-dictation/.venv/bin/python /path/to/wayland-whisper-dictation/src/dictate.py`
+> - **Sway:** `bindsym $mod+Alt+d exec "/path/to/wayland-whisper-dictation/.venv/bin/python" "/path/to/wayland-whisper-dictation/src/dictate.py"`
+> - **Hyprland:** `bind = $mainMod ALT, D, exec, "/path/to/wayland-whisper-dictation/.venv/bin/python" "/path/to/wayland-whisper-dictation/src/dictate.py"`
 
 > **First-Run Model Download:** On your very first dictation run, `faster-whisper` downloads the configured CTranslate2 model once to `~/.cache/huggingface/hub`. All subsequent dictations run 100% offline.
 

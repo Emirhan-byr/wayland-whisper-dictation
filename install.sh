@@ -122,6 +122,9 @@ else
     log_info "Preserving existing configuration at ${CONFIG_FILE}."
 fi
 
+log_info "Running environment check..."
+"${VENV_DIR}/bin/python" "${ENTRY_SCRIPT}" --check || log_warn "Environment check reported issues (see above)."
+
 echo ""
 echo "========================================================================"
 echo " Wayland Whisper Dictation installed successfully!"
@@ -131,9 +134,9 @@ echo "1. Open GNOME Settings:"
 echo "   Settings -> Keyboard -> Keyboard Shortcuts -> View and Customize Shortcuts -> Custom Shortcuts"
 echo ""
 echo "2. Add a new Custom Shortcut using this exact command:"
-echo "   ${VENV_DIR}/bin/python ${ENTRY_SCRIPT}"
+echo "   \"${VENV_DIR}/bin/python\" \"${ENTRY_SCRIPT}\""
 echo ""
-echo "3. Assign a comfortable shortcut (for example: Super+D or Ctrl+Alt+Space)."
+echo "3. Assign a comfortable shortcut (for example: F9, Super+Alt+D, or Ctrl+Alt+Space)."
 echo ""
 echo "4. Configuration file:"
 echo "   ${CONFIG_FILE}"

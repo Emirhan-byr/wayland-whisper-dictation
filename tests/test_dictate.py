@@ -178,6 +178,56 @@ class RuntimeAndConfigTests(unittest.TestCase):
         example_path = Path(__file__).resolve().parents[1] / "config.example.json"
         self.assertEqual(dictate.load_or_create_config(example_path), expected)
 
+    def test_write_temp_wav_unlinks_file_on_write_failure(self) -> None:
+        """Delete orphaned temp WAV file if writing or chmod fails."""
+        samples = np.zeros(1600, dtype=np.int16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runtime_path = Path(tmpdir)
+            with mock.patch.object(
+                dictate.wavfile,
+                "write",
+                side_effect=OSError("disk full"),
+            ):
+                with self.assertRaises(OSError):
+                    dictate.write_temp_wav(samples, runtime_dir=runtime_path)
+            self.assertEqual(list(runtime_path.iterdir()), [])
+
+    def test_environment_check_requires_wayland_display(self) -> None:
+        """Report failure when WAYLAND_DISPLAY is unset and succeed when active."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_dir = Path(tmpdir) / "cfg"
+            run_dir = Path(tmpdir) / "run"
+            run_dir.mkdir()
+            base_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k != "WAYLAND_DISPLAY"
+            }
+            base_env["XDG_CONFIG_HOME"] = str(cfg_dir)
+            base_env["XDG_RUNTIME_DIR"] = str(run_dir)
+
+            with (
+                mock.patch.object(
+                    dictate.shutil,
+                    "which",
+                    side_effect=lambda name: f"/usr/bin/{name}",
+                ),
+                mock.patch.object(
+                    dictate.sd,
+                    "query_devices",
+                    return_value=[{"max_input_channels": 2}],
+                ),
+            ):
+                with mock.patch.dict(os.environ, base_env, clear=True):
+                    self.assertEqual(dictate.run_environment_check(), 1)
+
+                with mock.patch.dict(
+                    os.environ,
+                    {**base_env, "WAYLAND_DISPLAY": "wayland-0"},
+                    clear=True,
+                ):
+                    self.assertEqual(dictate.run_environment_check(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
