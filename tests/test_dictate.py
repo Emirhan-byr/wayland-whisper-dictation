@@ -38,8 +38,14 @@ class TranscribeAudioTests(unittest.TestCase):
         captured: dict[str, object] = {}
 
         class FakeWhisperModel:
-            def __init__(self, model_size: str, device: str, compute_type: str) -> None:
-                captured["init"] = (model_size, device, compute_type)
+            def __init__(
+                self,
+                model_size: str,
+                device: str,
+                compute_type: str,
+                cpu_threads: int = 0,
+            ) -> None:
+                captured["init"] = (model_size, device, compute_type, cpu_threads)
 
             def transcribe(
                 self,
@@ -67,6 +73,8 @@ class TranscribeAudioTests(unittest.TestCase):
                 language="tr",
                 device="cpu",
                 compute_type="int8",
+                cpu_threads=6,
+                beam_size=3,
             )
             with mock.patch("faster_whisper.WhisperModel", FakeWhisperModel):
                 transcript = dictate.transcribe_audio(wav_path, config)
@@ -82,9 +90,9 @@ class TranscribeAudioTests(unittest.TestCase):
         self.assertTrue(
             np.allclose(audio_arg, samples.astype(np.float32) / np.float32(32768.0))
         )
-        self.assertEqual(captured.get("init"), ("small", "cpu", "int8"))
+        self.assertEqual(captured.get("init"), ("small", "cpu", "int8", 6))
         self.assertEqual(captured.get("language"), "tr")
-        self.assertEqual(captured.get("beam_size"), 5)
+        self.assertEqual(captured.get("beam_size"), 3)
         self.assertIs(captured.get("vad_filter"), True)
         self.assertEqual(transcript, "Merhaba dünya, şğüıöç")
 
@@ -168,11 +176,15 @@ class RuntimeAndConfigTests(unittest.TestCase):
                 raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
 
         self.assertEqual(raw_cfg["language"], "auto")
+        self.assertEqual(raw_cfg["cpu_threads"], 4)
+        self.assertEqual(raw_cfg["beam_size"], 2)
         expected = dictate.DictationConfig(
             model_size="small",
             language=None,
             device="cpu",
             compute_type="int8",
+            cpu_threads=4,
+            beam_size=2,
         )
         self.assertEqual(cfg, expected)
 
@@ -284,6 +296,37 @@ class RuntimeAndConfigTests(unittest.TestCase):
             self.assertEqual(notifications, ["Dictation Error"])
             mock_record.assert_not_called()
             self.assertFalse(pid_file.exists())
+
+    def test_config_validates_cpu_threads_and_beam_size(self) -> None:
+        """Accept valid cpu_threads/beam_size bounds and reject bools or out-of-range values."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            cfg_path = Path(tmpdir) / "config.json"
+
+            cfg_path.write_text(
+                json.dumps({"cpu_threads": 0, "beam_size": 1}),
+                encoding="utf-8",
+            )
+            boundary_cfg = dictate.load_or_create_config(cfg_path)
+            self.assertEqual(boundary_cfg.cpu_threads, 0)
+            self.assertEqual(boundary_cfg.beam_size, 1)
+
+            for bad_threads in (True, False, -1, "4", 2.5, None):
+                with self.subTest(cpu_threads=bad_threads):
+                    cfg_path.write_text(
+                        json.dumps({"cpu_threads": bad_threads}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ValueError):
+                        dictate.load_or_create_config(cfg_path)
+
+            for bad_beam in (True, False, 0, -2, "2", 1.5, None):
+                with self.subTest(beam_size=bad_beam):
+                    cfg_path.write_text(
+                        json.dumps({"beam_size": bad_beam}),
+                        encoding="utf-8",
+                    )
+                    with self.assertRaises(ValueError):
+                        dictate.load_or_create_config(cfg_path)
 
 
 if __name__ == "__main__":
