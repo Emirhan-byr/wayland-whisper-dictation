@@ -4,14 +4,15 @@
 Workflow:
 1. First invocation acquires a ``0600`` PID lockfile in ``$XDG_RUNTIME_DIR``
    (falling back to ``/tmp/wayland-whisper-<uid>.pid`` when unset), captures
-   16 kHz mono audio via PortAudio (``sounddevice``), and shows a synchronous
-   GNOME/Wayland ``"Listening..."`` notification.
+   16 kHz mono audio via PortAudio (``sounddevice``), shows a synchronous
+   GNOME/Wayland ``"Listening..."`` notification, and preloads the
+   ``faster-whisper`` model in a background daemon thread while recording.
 2. Second invocation detects the running PID, validates it, sends ``SIGUSR1``,
    and exits immediately.
 3. The first process handles ``SIGUSR1``, stops recording cleanly, writes an
    ephemeral ``0600`` WAV file in ``$XDG_RUNTIME_DIR`` (RAM-backed ``tmpfs`` when
-   available, falling back to ``/tmp``), transcribes offline with
-   ``faster-whisper``, copies UTF-8 text to the Wayland clipboard via
+   available, falling back to ``/tmp``), transcribes offline with the preloaded
+   ``faster-whisper`` model, copies UTF-8 text to the Wayland clipboard via
    ``wl-copy``, removes temporary files, and updates the notification banner.
 """
 
@@ -29,6 +30,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import TYPE_CHECKING, Any
 
@@ -548,11 +550,8 @@ def _resolve_cpu_threads(
     return max(1, min(8, (os.cpu_count() or 2) // 2))
 
 
-def transcribe_audio(wav_path: Path, config: DictationConfig) -> str:
-    """Run offline Whisper transcription on a SciPy-decoded float32 waveform."""
-    start_time = time.monotonic()
-    # Decode WAV directly via SciPy so faster-whisper skips PyAV (av.open).
-    audio = load_wav_as_float32(wav_path)
+def _load_whisper_model(config: DictationConfig) -> Any:
+    """Instantiate a ``WhisperModel`` using resolved configuration settings."""
     from faster_whisper import WhisperModel
 
     effective_threads = _resolve_cpu_threads(config.cpu_threads)
@@ -565,12 +564,81 @@ def transcribe_audio(wav_path: Path, config: DictationConfig) -> str:
         effective_threads,
         config.beam_size,
     )
-    model = WhisperModel(
+    return WhisperModel(
         config.model_size,
         device=config.device,
         compute_type=config.compute_type,
         cpu_threads=effective_threads,
     )
+
+
+class _ModelPreloader:
+    """Loads ``WhisperModel`` in a background daemon thread during audio capture."""
+
+    def __init__(self, config: DictationConfig) -> None:
+        self._config = config
+        self._model: Any = None
+        self._error: Exception | None = None
+        self._done = threading.Event()
+        self._thread = threading.Thread(
+            target=self._run,
+            name="whisper-model-preloader",
+            daemon=True,
+        )
+
+    def start(self) -> _ModelPreloader:
+        """Start background model loading and return self."""
+        self._thread.start()
+        return self
+
+    def _run(self) -> None:
+        start_time = time.monotonic()
+        try:
+            self._model = _load_whisper_model(self._config)
+            logger.debug(
+                "Background Whisper model preload completed in %.2fs.",
+                time.monotonic() - start_time,
+            )
+        except Exception as exc:
+            self._error = exc
+            logger.debug(
+                "Background Whisper model preload failed after %.2fs: %s",
+                time.monotonic() - start_time,
+                exc,
+            )
+        finally:
+            self._done.set()
+
+    def wait(self) -> Any:
+        """Block until preloading finishes, re-raising any loading exception."""
+        self._done.wait()
+        self._thread.join()
+        if self._error is not None:
+            raise self._error
+        return self._model
+
+
+def start_model_preload(config: DictationConfig) -> _ModelPreloader:
+    """Start loading ``WhisperModel`` asynchronously in a daemon thread."""
+    return _ModelPreloader(config).start()
+
+
+def transcribe_audio(wav_path: Path, config: DictationConfig, model: Any = None) -> str:
+    """Run offline Whisper transcription on a SciPy-decoded float32 waveform."""
+    start_time = time.monotonic()
+    # Decode WAV directly via SciPy so faster-whisper skips PyAV (av.open).
+    audio = load_wav_as_float32(wav_path)
+
+    if model is None:
+        model = _load_whisper_model(config)
+    else:
+        logger.debug(
+            "Using preloaded Whisper model '%s' (language=%s, beam_size=%d).",
+            config.model_size,
+            config.language or "auto",
+            config.beam_size,
+        )
+
     segments, info = model.transcribe(
         audio,
         language=config.language,
@@ -644,6 +712,7 @@ def run_dictation(
             "Press shortcut again to stop and transcribe.",
             icon="audio-input-microphone",
         )
+        preloader = start_model_preload(config)
         audio = record_audio(state)
 
         if state.abort_requested:
@@ -665,7 +734,8 @@ def run_dictation(
             f"Running offline Whisper ({config.model_size})...",
             icon="system-run",
         )
-        transcript = transcribe_audio(wav_path, config)
+        model = preloader.wait()
+        transcript = transcribe_audio(wav_path, config, model=model)
 
         if not transcript:
             logger.info("No speech detected in recorded audio.")
