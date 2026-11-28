@@ -48,7 +48,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "language": "auto",
     "device": "cpu",
     "compute_type": "int8",
-    "cpu_threads": 4,
+    "cpu_threads": 0,
     "beam_size": 2,
 }
 
@@ -63,7 +63,7 @@ class DictationConfig:
     language: str | None
     device: str
     compute_type: str
-    cpu_threads: int = 4
+    cpu_threads: int = 0
     beam_size: int = 2
 
 
@@ -505,6 +505,49 @@ def load_wav_as_float32(wav_path: Path) -> np.ndarray:
     return np.ascontiguousarray(audio.reshape(-1), dtype=np.float32)
 
 
+def _detect_physical_cores(
+    cpu_root: Path = Path("/sys/devices/system/cpu"),
+) -> int | None:
+    """Count unique physical CPU cores via Linux sysfs topology, or None if unavailable."""
+    pairs: set[tuple[str, str]] = set()
+    try:
+        core_id_paths = list(cpu_root.glob("cpu[0-9]*/topology/core_id"))
+    except OSError:
+        return None
+
+    for core_id_path in core_id_paths:
+        try:
+            core_id = core_id_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if not core_id:
+            continue
+
+        pkg_path = core_id_path.parent / "physical_package_id"
+        try:
+            pkg_id = pkg_path.read_text(encoding="utf-8").strip() or "0"
+        except OSError:
+            pkg_id = "0"
+
+        pairs.add((pkg_id, core_id))
+
+    return len(pairs) if pairs else None
+
+
+def _resolve_cpu_threads(
+    configured: int,
+    cpu_root: Path = Path("/sys/devices/system/cpu"),
+) -> int:
+    """Resolve effective CPU thread count; ``0`` auto-detects physical cores (capped at 8)."""
+    if configured > 0:
+        return configured
+
+    physical = _detect_physical_cores(cpu_root=cpu_root)
+    if physical is not None and physical > 0:
+        return max(1, min(8, physical))
+    return max(1, min(8, (os.cpu_count() or 2) // 2))
+
+
 def transcribe_audio(wav_path: Path, config: DictationConfig) -> str:
     """Run offline Whisper transcription on a SciPy-decoded float32 waveform."""
     start_time = time.monotonic()
@@ -512,20 +555,21 @@ def transcribe_audio(wav_path: Path, config: DictationConfig) -> str:
     audio = load_wav_as_float32(wav_path)
     from faster_whisper import WhisperModel
 
+    effective_threads = _resolve_cpu_threads(config.cpu_threads)
     logger.info(
         "Loading Whisper model '%s' (device=%s, compute_type=%s, language=%s, cpu_threads=%d, beam_size=%d)...",
         config.model_size,
         config.device,
         config.compute_type,
         config.language or "auto",
-        config.cpu_threads,
+        effective_threads,
         config.beam_size,
     )
     model = WhisperModel(
         config.model_size,
         device=config.device,
         compute_type=config.compute_type,
-        cpu_threads=config.cpu_threads,
+        cpu_threads=effective_threads,
     )
     segments, info = model.transcribe(
         audio,
@@ -674,11 +718,16 @@ def run_environment_check(config_path: Path | None = None) -> int:
     resolved_cfg = get_config_path(config_path)
     try:
         config = load_or_create_config(config_path)
+        threads_desc = (
+            f"auto ({_resolve_cpu_threads(0)})"
+            if config.cpu_threads == 0
+            else str(config.cpu_threads)
+        )
         print(
             f"Config OK:   {resolved_cfg} "
             f"(model={config.model_size}, lang={config.language or 'auto'}, "
             f"device={config.device}, compute={config.compute_type}, "
-            f"cpu_threads={config.cpu_threads}, beam_size={config.beam_size})"
+            f"cpu_threads={threads_desc}, beam_size={config.beam_size})"
         )
     except (ValueError, OSError) as exc:
         print(f"Config ERR:  {resolved_cfg} ({exc})")

@@ -123,7 +123,7 @@ Configuration lives at `~/.config/wayland-whisper/config.json` (respecting `XDG_
   "language": "auto",
   "device": "cpu",
   "compute_type": "int8",
-  "cpu_threads": 4,
+  "cpu_threads": 0,
   "beam_size": 2
 }
 ```
@@ -134,7 +134,7 @@ Configuration lives at `~/.config/wayland-whisper/config.json` (respecting `XDG_
 | `language` | `"auto"` | Automatic multilingual detection by default (`"auto"` or `null`). Set an ISO-639-1 language code (`"tr"`, `"en"`, `"de"`, etc.) for faster and stricter single-language dictation. |
 | `device` | `"cpu"` | Inference backend: `"cpu"`, `"cuda"`, or `"auto"`. |
 | `compute_type` | `"int8"` | Quantization mode: `"int8"` (fast & low-RAM on CPU), `"float16"` (GPU), `"int8_float16"`, or `"float32"`. |
-| `cpu_threads` | `4` | Number of CPU threads used by CTranslate2 (`>= 0`; set `0` to let CTranslate2 auto-select). |
+| `cpu_threads` | `0` | Number of CPU threads used by CTranslate2 (`>= 0`). `0` auto-detects unique physical CPU cores (capped at 8); set a positive integer to override. |
 | `beam_size` | `2` | Beam search width (`>= 1`). Lower values such as `2` cut CPU transcription latency significantly versus `5` with negligible accuracy loss. |
 
 ---

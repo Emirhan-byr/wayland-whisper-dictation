@@ -122,6 +122,52 @@ class TranscribeAudioTests(unittest.TestCase):
         finally:
             wav_path.unlink(missing_ok=True)
 
+    def test_transcribe_audio_resolves_auto_cpu_threads(self) -> None:
+        """Pass resolved physical thread count when cpu_threads is 0 (auto)."""
+        samples = np.zeros(1600, dtype=np.int16)
+        captured: dict[str, int] = {}
+
+        class FakeWhisperModel:
+            def __init__(
+                self,
+                model_size: str,
+                device: str,
+                compute_type: str,
+                cpu_threads: int = 0,
+            ) -> None:
+                captured["cpu_threads"] = cpu_threads
+
+            def transcribe(
+                self,
+                audio: object,
+                *,
+                language: str | None = None,
+                beam_size: int = 2,
+                vad_filter: bool = False,
+            ) -> tuple[object, object]:
+                return iter([]), SimpleNamespace(language="en")
+
+        wav_path = dictate.write_temp_wav(samples)
+        try:
+            config = dictate.DictationConfig(
+                model_size="small",
+                language=None,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=0,
+                beam_size=2,
+            )
+            with (
+                mock.patch("faster_whisper.WhisperModel", FakeWhisperModel),
+                mock.patch.object(dictate, "_resolve_cpu_threads", return_value=4) as mock_resolve,
+            ):
+                dictate.transcribe_audio(wav_path, config)
+        finally:
+            wav_path.unlink(missing_ok=True)
+
+        mock_resolve.assert_called_once_with(0)
+        self.assertEqual(captured.get("cpu_threads"), 4)
+
 
 class RuntimeAndConfigTests(unittest.TestCase):
     """Verify XDG_RUNTIME_DIR handling, /tmp fallbacks, and default config values."""
@@ -176,14 +222,14 @@ class RuntimeAndConfigTests(unittest.TestCase):
                 raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
 
         self.assertEqual(raw_cfg["language"], "auto")
-        self.assertEqual(raw_cfg["cpu_threads"], 4)
+        self.assertEqual(raw_cfg["cpu_threads"], 0)
         self.assertEqual(raw_cfg["beam_size"], 2)
         expected = dictate.DictationConfig(
             model_size="small",
             language=None,
             device="cpu",
             compute_type="int8",
-            cpu_threads=4,
+            cpu_threads=0,
             beam_size=2,
         )
         self.assertEqual(cfg, expected)
@@ -327,6 +373,47 @@ class RuntimeAndConfigTests(unittest.TestCase):
                     )
                     with self.assertRaises(ValueError):
                         dictate.load_or_create_config(cfg_path)
+
+    def test_resolve_cpu_threads_auto_and_override(self) -> None:
+        """Auto-detect physical CPU cores (capped at 8) and preserve explicit overrides."""
+        for override in (1, 6, 12):
+            self.assertEqual(dictate._resolve_cpu_threads(override), override)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 8 logical CPUs across 4 unique (package, core) pairs -> 4 physical cores
+            cpu_root_4 = Path(tmpdir) / "cpu_4c_8t"
+            for logical_idx in range(8):
+                topo = cpu_root_4 / f"cpu{logical_idx}" / "topology"
+                topo.mkdir(parents=True)
+                (topo / "physical_package_id").write_text("0\n", encoding="utf-8")
+                (topo / "core_id").write_text(f"{logical_idx % 4}\n", encoding="utf-8")
+            self.assertEqual(dictate._resolve_cpu_threads(0, cpu_root=cpu_root_4), 4)
+
+            # 24 logical CPUs across 12 unique (package, core) pairs -> capped at 8
+            cpu_root_12 = Path(tmpdir) / "cpu_12c_24t"
+            for logical_idx in range(24):
+                topo = cpu_root_12 / f"cpu{logical_idx}" / "topology"
+                topo.mkdir(parents=True)
+                (topo / "physical_package_id").write_text("0\n", encoding="utf-8")
+                (topo / "core_id").write_text(f"{logical_idx % 12}\n", encoding="utf-8")
+            self.assertEqual(dictate._resolve_cpu_threads(0, cpu_root=cpu_root_12), 8)
+
+            missing_root = Path(tmpdir) / "nonexistent"
+            for logical_count, expected in (
+                (1, 1),
+                (4, 2),
+                (16, 8),
+                (32, 8),
+                (None, 1),
+            ):
+                with (
+                    self.subTest(logical_count=logical_count),
+                    mock.patch.object(dictate.os, "cpu_count", return_value=logical_count),
+                ):
+                    self.assertEqual(
+                        dictate._resolve_cpu_threads(0, cpu_root=missing_root),
+                        expected,
+                    )
 
 
 if __name__ == "__main__":
