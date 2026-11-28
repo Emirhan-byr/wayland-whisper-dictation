@@ -439,8 +439,13 @@ def write_temp_wav(audio: np.ndarray, runtime_dir: Path | None = None) -> Path:
     ) as tmp:
         wav_path = Path(tmp.name)
 
-    wavfile.write(str(wav_path), SAMPLE_RATE, audio)
-    os.chmod(wav_path, 0o600)
+    try:
+        wavfile.write(str(wav_path), SAMPLE_RATE, audio)
+        os.chmod(wav_path, 0o600)
+    except Exception:
+        wav_path.unlink(missing_ok=True)
+        raise
+
     logger.debug("Wrote temporary WAV file %s", wav_path)
     return wav_path
 
@@ -609,10 +614,18 @@ def run_environment_check(config_path: Path | None = None) -> int:
 
     wl_copy_path = shutil.which("wl-copy")
     notify_path = shutil.which("notify-send")
+    wayland_display = os.environ.get("WAYLAND_DISPLAY", "").strip()
     print(f"Python:      {sys.version.split()[0]} ({sys.executable})")
+    print(f"Wayland:     {wayland_display or 'MISSING (WAYLAND_DISPLAY is unset)'}")
     print(f"wl-copy:     {wl_copy_path or 'MISSING'}")
     print(f"notify-send: {notify_path or 'MISSING (notifications disabled)'}")
     print(f"Runtime dir: {get_runtime_dir()} (pid={get_pid_file()})")
+
+    if not wayland_display:
+        errors.append(
+            "No active Wayland display session (WAYLAND_DISPLAY is unset). "
+            "wl-copy requires Wayland."
+        )
 
     if not wl_copy_path:
         errors.append("Missing required 'wl-copy' binary (install wl-clipboard).")
