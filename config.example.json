@@ -3,10 +3,14 @@
     "model_size": "Whisper model size (tiny, base, small, medium, large-v3, distil-large-v3) or local CTranslate2 directory path. Default: small",
     "language": "ISO-639-1 language code (e.g. 'tr', 'en', 'de') for faster/stricter single-language dictation, or 'auto' / null for automatic multilingual detection. Default: auto",
     "device": "Compute device: 'cpu', 'cuda', or 'auto'. Default: cpu",
-    "compute_type": "Quantization type: 'int8' (recommended for CPU), 'float16' (CUDA), 'int8_float16', or 'float32'. Default: int8"
+    "compute_type": "Quantization type: 'int8' (recommended for CPU), 'float16' (CUDA), 'int8_float16', or 'float32'. Default: int8",
+    "cpu_threads": "Number of CPU threads for CTranslate2 inference (0 lets CTranslate2 auto-select). Default: 4",
+    "beam_size": "Beam search width (>= 1). Lower values like 2 give much faster CPU dictation with negligible accuracy loss. Default: 2"
   },
   "model_size": "small",
   "language": "auto",
   "device": "cpu",
-  "compute_type": "int8"
+  "compute_type": "int8",
+  "cpu_threads": 4,
+  "beam_size": 2
 }

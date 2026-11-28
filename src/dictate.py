@@ -48,6 +48,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "language": "auto",
     "device": "cpu",
     "compute_type": "int8",
+    "cpu_threads": 4,
+    "beam_size": 2,
 }
 
 logger = logging.getLogger("wayland_whisper")
@@ -61,6 +63,8 @@ class DictationConfig:
     language: str | None
     device: str
     compute_type: str
+    cpu_threads: int = 4
+    beam_size: int = 2
 
 
 @dataclass
@@ -126,6 +130,16 @@ def _require_non_empty_str(data: dict[str, Any], key: str) -> str:
     return value.strip()
 
 
+def _require_int(data: dict[str, Any], key: str, *, minimum: int) -> int:
+    """Validate that a configuration field is an integer >= ``minimum`` (excluding bools)."""
+    value = data.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        raise ValueError(
+            f"Configuration field '{key}' must be an integer >= {minimum}."
+        )
+    return value
+
+
 def _normalize_language(raw_language: Any) -> str | None:
     """Normalize language code; ``None``, empty string, or ``'auto'`` yields auto-detect."""
     if raw_language is None:
@@ -165,6 +179,8 @@ def load_or_create_config(config_path: Path | None = None) -> DictationConfig:
         language=_normalize_language(raw_data.get("language")),
         device=_require_non_empty_str(raw_data, "device"),
         compute_type=_require_non_empty_str(raw_data, "compute_type"),
+        cpu_threads=_require_int(raw_data, "cpu_threads", minimum=0),
+        beam_size=_require_int(raw_data, "beam_size", minimum=1),
     )
 
 
@@ -497,21 +513,24 @@ def transcribe_audio(wav_path: Path, config: DictationConfig) -> str:
     from faster_whisper import WhisperModel
 
     logger.info(
-        "Loading Whisper model '%s' (device=%s, compute_type=%s, language=%s)...",
+        "Loading Whisper model '%s' (device=%s, compute_type=%s, language=%s, cpu_threads=%d, beam_size=%d)...",
         config.model_size,
         config.device,
         config.compute_type,
         config.language or "auto",
+        config.cpu_threads,
+        config.beam_size,
     )
     model = WhisperModel(
         config.model_size,
         device=config.device,
         compute_type=config.compute_type,
+        cpu_threads=config.cpu_threads,
     )
     segments, info = model.transcribe(
         audio,
         language=config.language,
-        beam_size=5,
+        beam_size=config.beam_size,
         vad_filter=True,
     )
     parts = [segment.text.strip() for segment in segments if segment.text and segment.text.strip()]
@@ -658,7 +677,8 @@ def run_environment_check(config_path: Path | None = None) -> int:
         print(
             f"Config OK:   {resolved_cfg} "
             f"(model={config.model_size}, lang={config.language or 'auto'}, "
-            f"device={config.device}, compute={config.compute_type})"
+            f"device={config.device}, compute={config.compute_type}, "
+            f"cpu_threads={config.cpu_threads}, beam_size={config.beam_size})"
         )
     except (ValueError, OSError) as exc:
         print(f"Config ERR:  {resolved_cfg} ({exc})")
