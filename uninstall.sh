@@ -6,7 +6,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 VENV_DIR="${SCRIPT_DIR}/.venv"
 CONFIG_DIR="${XDG_CONFIG_HOME:-${HOME}/.config}/wayland-whisper"
-PID_FILE="/tmp/wayland-whisper.pid"
+FALLBACK_PID_FILE="/tmp/wayland-whisper-$(id -u).pid"
 
 PURGE_CONFIG=false
 ASSUME_YES=false
@@ -48,19 +48,23 @@ log_info() {
     printf '[uninstall] %s\n' "$1"
 }
 
-stop_running_instance() {
-    if [[ -L "${PID_FILE}" ]]; then
-        log_info "Removing symlink at ${PID_FILE}."
-        rm -f "${PID_FILE}"
+stop_running_instance_at() {
+    local pid_file="$1"
+
+    if [[ -L "${pid_file}" ]]; then
+        if [[ -O "${pid_file}" ]]; then
+            log_info "Removing symlink at ${pid_file}."
+            rm -f "${pid_file}"
+        fi
         return
     fi
 
-    if [[ ! -f "${PID_FILE}" ]]; then
+    if [[ ! -f "${pid_file}" ]] || [[ ! -O "${pid_file}" ]]; then
         return
     fi
 
     local pid
-    pid="$(tr -d '[:space:]' < "${PID_FILE}")"
+    pid="$(tr -d '[:space:]' < "${pid_file}")"
     if [[ "${pid}" =~ ^[0-9]+$ ]] && [[ -r "/proc/${pid}/cmdline" ]]; then
         if tr '\0' ' ' < "/proc/${pid}/cmdline" | grep -q "dictate.py"; then
             log_info "Stopping running dictation process (PID ${pid})..."
@@ -69,12 +73,17 @@ stop_running_instance() {
         fi
     fi
 
-    rm -f "${PID_FILE}"
+    rm -f "${pid_file}"
 }
 
-stop_running_instance
+if [[ -n "${XDG_RUNTIME_DIR:-}" && -d "${XDG_RUNTIME_DIR}" ]]; then
+    stop_running_instance_at "${XDG_RUNTIME_DIR}/wayland-whisper.pid"
+    find "${XDG_RUNTIME_DIR}" -maxdepth 1 -user "$(id -u)" -name 'wayland-whisper-*.wav' -type f -delete 2>/dev/null || true
+fi
 
-# Remove any orphaned ephemeral WAV recordings owned by the current user.
+stop_running_instance_at "${FALLBACK_PID_FILE}"
+
+# Remove any orphaned ephemeral WAV recordings owned by the current user in /tmp fallback.
 find /tmp -maxdepth 1 -user "$(id -u)" -name 'wayland-whisper-*.wav' -type f -delete 2>/dev/null || true
 
 if [[ -d "${VENV_DIR}" ]]; then

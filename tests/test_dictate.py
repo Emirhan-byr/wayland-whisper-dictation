@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
+import stat
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -109,6 +112,71 @@ class TranscribeAudioTests(unittest.TestCase):
                 model_cls.assert_not_called()
         finally:
             wav_path.unlink(missing_ok=True)
+
+
+class RuntimeAndConfigTests(unittest.TestCase):
+    """Verify XDG_RUNTIME_DIR handling, /tmp fallbacks, and default config values."""
+
+    def test_runtime_dir_and_pid_file_use_xdg_runtime_dir(self) -> None:
+        """Store PID lockfile and ephemeral WAV inside writable XDG_RUNTIME_DIR."""
+        samples = np.zeros(1600, dtype=np.int16)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runtime_path = Path(tmpdir)
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": tmpdir}):
+                self.assertEqual(dictate.get_runtime_dir(), runtime_path)
+                self.assertEqual(dictate.get_pid_file(), runtime_path / "wayland-whisper.pid")
+
+                wav_path = dictate.write_temp_wav(samples)
+                self.assertEqual(wav_path.parent, runtime_path)
+                self.assertEqual(stat.S_IMODE(wav_path.stat().st_mode), 0o600)
+
+                dictate.acquire_pid_lock()
+                pid_file = runtime_path / "wayland-whisper.pid"
+                self.assertTrue(pid_file.exists())
+                self.assertEqual(stat.S_IMODE(pid_file.stat().st_mode), 0o600)
+                self.assertEqual(pid_file.read_text(encoding="utf-8").strip(), str(os.getpid()))
+
+                dictate.release_pid_lock()
+                self.assertFalse(pid_file.exists())
+
+    def test_runtime_dir_and_pid_file_fallback_when_xdg_unset(self) -> None:
+        """Fall back to /tmp and per-UID PID filename when XDG_RUNTIME_DIR is unset."""
+        samples = np.zeros(1600, dtype=np.int16)
+        cleaned_env = {k: v for k, v in os.environ.items() if k != "XDG_RUNTIME_DIR"}
+        wav_path: Path | None = None
+        with mock.patch.dict(os.environ, cleaned_env, clear=True):
+            self.assertEqual(dictate.get_runtime_dir(), Path("/tmp"))
+            self.assertEqual(
+                dictate.get_pid_file(),
+                Path(f"/tmp/wayland-whisper-{os.getuid()}.pid"),
+            )
+            try:
+                wav_path = dictate.write_temp_wav(samples)
+                self.assertEqual(wav_path.parent, Path("/tmp"))
+                self.assertEqual(stat.S_IMODE(wav_path.stat().st_mode), 0o600)
+            finally:
+                if wav_path is not None:
+                    wav_path.unlink(missing_ok=True)
+
+    def test_default_config_uses_auto_language(self) -> None:
+        """Default generated config and config.example.json enable auto language detection."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": tmpdir}):
+                cfg = dictate.load_or_create_config()
+                cfg_file = Path(tmpdir) / "wayland-whisper" / "config.json"
+                raw_cfg = json.loads(cfg_file.read_text(encoding="utf-8"))
+
+        self.assertEqual(raw_cfg["language"], "auto")
+        expected = dictate.DictationConfig(
+            model_size="small",
+            language=None,
+            device="cpu",
+            compute_type="int8",
+        )
+        self.assertEqual(cfg, expected)
+
+        example_path = Path(__file__).resolve().parents[1] / "config.example.json"
+        self.assertEqual(dictate.load_or_create_config(example_path), expected)
 
 
 if __name__ == "__main__":

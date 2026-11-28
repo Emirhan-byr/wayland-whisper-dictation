@@ -16,7 +16,7 @@ Press a single keyboard shortcut to start speaking, press it again to stop, and 
 
 - **100% Offline Transcription:** Powered by [`faster-whisper`](https://github.com/SYSTRAN/faster-whisper) (CTranslate2) with bundled Silero VAD filtering—no cloud APIs, no API keys, and no audio ever leaves your machine.
 - **Zero-Privilege Wayland Design:** Copies transcribed UTF-8 text directly to the Wayland clipboard via `wl-copy` without keystroke injection or elevated system permissions.
-- **Single-Shortcut Toggle (`SIGUSR1`):** First shortcut press captures 16 kHz mono audio; second press sends `SIGUSR1` via `/tmp/wayland-whisper.pid` to stop recording and transcribe immediately.
+- **Single-Shortcut Toggle (`SIGUSR1`):** First shortcut press captures 16 kHz mono audio; second press sends `SIGUSR1` via `$XDG_RUNTIME_DIR/wayland-whisper.pid` (falling back to `/tmp/wayland-whisper-<uid>.pid` if unset) to stop recording and transcribe immediately.
 - **Non-Stacking GNOME Notifications:** Uses `notify-send` with `x-canonical-private-synchronous:wayland-whisper` so status banners (`Listening...` -> `Transcribing...` -> `Copied to Clipboard (Ctrl+V)`) replace each other cleanly in GNOME's top-center banner.
 - **Self-Initializing Configuration:** Automatically generates `~/.config/wayland-whisper/config.json` on first run while keeping local dependencies isolated inside `.venv/`.
 
@@ -33,8 +33,8 @@ Many Linux dictation tools rely on synthetic input injection (`ydotool`, `wtype`
 | **Privilege Level** | Standard unprivileged user | No root daemons, no `uinput`, and no `input` group membership required. |
 | **Input Surface** | Clipboard-only (`wl-copy`) | You stay in full control of when and where text is pasted (`Ctrl+V`), eliminating accidental keystrokes into terminals or privileged windows. |
 | **UI Layer** | Native `notify-send` only | Zero custom GUI windows, zero overlay layers (`gtk4-layer-shell`), and zero background tray bloat. |
-| **Ephemeral Audio** | `0600` temp WAV in `/tmp`, unlinked in `finally` | Recorded audio is readable only by your UID and deleted immediately after transcription (or cancellation). |
-| **PID Lock Safety** | `O_CREAT \| O_EXCL \| O_NOFOLLOW` + `/proc/<pid>/cmdline` verification | Prevents `/tmp` symlink attacks and avoids signaling an unrelated recycled PID. |
+| **Ephemeral Audio** | `0600` temp WAV in `$XDG_RUNTIME_DIR` (`tmpfs`), unlinked in `finally` | Recorded audio stays in RAM (`tmpfs`, never touching disk when `$XDG_RUNTIME_DIR` is available), is readable only by your UID, and is deleted immediately after transcription (or cancellation). Falls back to `/tmp` only if `XDG_RUNTIME_DIR` is unset. |
+| **PID Lock Safety** | `O_CREAT \| O_EXCL \| O_NOFOLLOW` in `$XDG_RUNTIME_DIR` (or per-UID `/tmp`) + `/proc/<pid>/cmdline` verification | Eliminates multi-user `/tmp` lockfile collisions, prevents symlink attacks, and avoids signaling an unrelated recycled PID. |
 | **Log & Banner Hygiene** | Metadata only | Logs and desktop notifications never print or store raw dictated text. |
 
 ---
@@ -43,14 +43,14 @@ Many Linux dictation tools rely on synthetic input injection (`ydotool`, `wtype`
 
 ```text
 [Shortcut Press 1]
-   └─> src/dictate.py creates /tmp/wayland-whisper.pid (0600)
+   └─> src/dictate.py creates $XDG_RUNTIME_DIR/wayland-whisper.pid (0600)
    └─> notify-send: "Listening..."
    └─> sounddevice captures 16 kHz mono int16 PCM in memory
 
 [Shortcut Press 2]
    └─> Second dictate.py instance verifies /proc/<pid>/cmdline
    └─> Sends SIGUSR1 to active recorder and exits immediately
-   └─> First instance stops recording, writes 0600 WAV in /tmp
+   └─> First instance stops recording, writes 0600 WAV in $XDG_RUNTIME_DIR (tmpfs)
    └─> notify-send: "Transcribing..."
    └─> faster-whisper transcribes offline (with Silero VAD)
    └─> wl-copy stores UTF-8 text on the Wayland clipboard
@@ -120,7 +120,7 @@ Configuration lives at `~/.config/wayland-whisper/config.json` (respecting `XDG_
 ```json
 {
   "model_size": "small",
-  "language": "tr",
+  "language": "auto",
   "device": "cpu",
   "compute_type": "int8"
 }
@@ -129,7 +129,7 @@ Configuration lives at `~/.config/wayland-whisper/config.json` (respecting `XDG_
 | Option | Default | Description |
 | :--- | :--- | :--- |
 | `model_size` | `"small"` | Whisper model (`tiny`, `base`, `small`, `medium`, `large-v3`, `distil-large-v3`) or path to a local CTranslate2 model directory. |
-| `language` | `"tr"` | ISO-639-1 language code (`"tr"`, `"en"`, `"de"`, etc.), or `null` / `"auto"` for automatic language detection. |
+| `language` | `"auto"` | Automatic multilingual detection by default (`"auto"` or `null`). Set an ISO-639-1 language code (`"tr"`, `"en"`, `"de"`, etc.) for faster and stricter single-language dictation. |
 | `device` | `"cpu"` | Inference backend: `"cpu"`, `"cuda"`, or `"auto"`. |
 | `compute_type` | `"int8"` | Quantization mode: `"int8"` (fast & low-RAM on CPU), `"float16"` (GPU), `"int8_float16"`, or `"float32"`. |
 
