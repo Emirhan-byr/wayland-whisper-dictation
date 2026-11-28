@@ -17,6 +17,7 @@ Press a single keyboard shortcut to start speaking, press it again to stop, and 
 - **100% Offline Transcription:** Powered by [`faster-whisper`](https://github.com/SYSTRAN/faster-whisper) (CTranslate2) with bundled Silero VAD filtering—no cloud APIs, no API keys, and no audio ever leaves your machine.
 - **Zero-Privilege Wayland Design:** Copies transcribed UTF-8 text directly to the Wayland clipboard via `wl-copy` without keystroke injection or elevated system permissions.
 - **Single-Shortcut Toggle (`SIGUSR1`):** First shortcut press captures 16 kHz mono audio; second press sends `SIGUSR1` via `$XDG_RUNTIME_DIR/wayland-whisper.pid` (falling back to `/tmp/wayland-whisper-<uid>.pid` if unset) to stop recording and transcribe immediately.
+- **Zero-Daemon, Low-Latency Preload:** Keeps 0 MB idle RAM between runs—no persistent background service—while preloading the Whisper model in a background daemon thread during recording so model initialization overlaps with your speech.
 - **Non-Stacking GNOME Notifications:** Uses `notify-send` with `x-canonical-private-synchronous:wayland-whisper` so status banners (`Listening...` -> `Transcribing...` -> `Copied to Clipboard (Ctrl+V)`) replace each other cleanly in GNOME's top-center banner.
 - **Self-Initializing Configuration:** Automatically generates `~/.config/wayland-whisper/config.json` on first run while keeping local dependencies isolated inside `.venv/`.
 
@@ -45,14 +46,15 @@ Many Linux dictation tools rely on synthetic input injection (`ydotool`, `wtype`
 [Shortcut Press 1]
    └─> src/dictate.py creates $XDG_RUNTIME_DIR/wayland-whisper.pid (0600)
    └─> notify-send: "Listening..."
-   └─> sounddevice captures 16 kHz mono int16 PCM in memory
+   ├─> sounddevice captures 16 kHz mono int16 PCM in memory
+   └─> background daemon thread preloads faster-whisper concurrently (0 MB idle RAM between runs)
 
 [Shortcut Press 2]
    └─> Second dictate.py instance verifies /proc/<pid>/cmdline
    └─> Sends SIGUSR1 to active recorder and exits immediately
    └─> First instance stops recording, writes 0600 WAV in $XDG_RUNTIME_DIR (tmpfs)
    └─> notify-send: "Transcribing..."
-   └─> faster-whisper transcribes offline (with Silero VAD)
+   └─> Preloaded faster-whisper model transcribes offline immediately (with Silero VAD)
    └─> wl-copy stores UTF-8 text on the Wayland clipboard
    └─> Temporary WAV and PID files are deleted in finally
    └─> notify-send: "Copied to Clipboard (Ctrl+V)"

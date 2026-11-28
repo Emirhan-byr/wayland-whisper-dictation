@@ -9,6 +9,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -167,6 +169,52 @@ class TranscribeAudioTests(unittest.TestCase):
 
         mock_resolve.assert_called_once_with(0)
         self.assertEqual(captured.get("cpu_threads"), 4)
+
+    def test_transcribe_audio_uses_preloaded_model_without_reloading(self) -> None:
+        """Use a preloaded model directly without instantiating WhisperModel again."""
+        samples = np.zeros(1600, dtype=np.int16)
+        captured: dict[str, object] = {}
+
+        class FakePreloadedModel:
+            def transcribe(
+                self,
+                audio: object,
+                *,
+                language: str | None = None,
+                beam_size: int = 2,
+                vad_filter: bool = False,
+            ) -> tuple[object, object]:
+                captured["audio"] = audio
+                captured["language"] = language
+                captured["beam_size"] = beam_size
+                captured["vad_filter"] = vad_filter
+                return iter([SimpleNamespace(text="preloaded ok")]), SimpleNamespace(language="en")
+
+        wav_path = dictate.write_temp_wav(samples)
+        try:
+            config = dictate.DictationConfig(
+                model_size="small",
+                language="en",
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=0,
+                beam_size=2,
+            )
+            preloaded = FakePreloadedModel()
+            with mock.patch("faster_whisper.WhisperModel") as model_cls:
+                transcript = dictate.transcribe_audio(wav_path, config, model=preloaded)
+                model_cls.assert_not_called()
+        finally:
+            wav_path.unlink(missing_ok=True)
+
+        audio_arg = captured.get("audio")
+        self.assertIsInstance(audio_arg, np.ndarray)
+        assert isinstance(audio_arg, np.ndarray)
+        self.assertEqual(audio_arg.dtype, np.float32)
+        self.assertEqual(captured.get("language"), "en")
+        self.assertEqual(captured.get("beam_size"), 2)
+        self.assertIs(captured.get("vad_filter"), True)
+        self.assertEqual(transcript, "preloaded ok")
 
 
 class RuntimeAndConfigTests(unittest.TestCase):
@@ -414,6 +462,246 @@ class RuntimeAndConfigTests(unittest.TestCase):
                         dictate._resolve_cpu_threads(0, cpu_root=missing_root),
                         expected,
                     )
+
+
+class ModelPreloadTests(unittest.TestCase):
+    """Verify background WhisperModel preloading during recording."""
+
+    def test_run_dictation_preloads_model_concurrently_and_passes_to_transcribe(self) -> None:
+        """Start model loading during recording and pass the preloaded instance to transcribe_audio."""
+        preload_started = threading.Event()
+        created_models: list[object] = []
+        notifications: list[str] = []
+        copied_texts: list[str] = []
+        transcribe_kwargs: list[dict[str, object]] = []
+
+        class FakeWhisperModel:
+            def __init__(
+                self,
+                model_size: str,
+                device: str,
+                compute_type: str,
+                cpu_threads: int = 0,
+            ) -> None:
+                self.init_args = (model_size, device, compute_type, cpu_threads)
+                preload_started.set()
+                created_models.append(self)
+
+            def transcribe(
+                self,
+                audio: object,
+                *,
+                language: str | None = None,
+                beam_size: int = 2,
+                vad_filter: bool = False,
+            ) -> tuple[object, object]:
+                return iter([SimpleNamespace(text="hello world")]), SimpleNamespace(language="en")
+
+        def fake_record_audio(_state: dictate.RecorderState) -> np.ndarray:
+            self.assertTrue(
+                preload_started.wait(timeout=2.0),
+                "Background model preload did not start during recording",
+            )
+            return np.zeros(1600, dtype=np.int16)
+
+        orig_transcribe = dictate.transcribe_audio
+
+        def wrapped_transcribe(
+            wav_path: Path,
+            config: dictate.DictationConfig,
+            model: object = None,
+        ) -> str:
+            transcribe_kwargs.append({"model": model})
+            return orig_transcribe(wav_path, config, model=model)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            run_dir = Path(tmpdir) / "run"
+            cfg_dir = Path(tmpdir) / "cfg"
+            run_dir.mkdir()
+            pid_file = run_dir / "wayland-whisper.pid"
+
+            env = {
+                **os.environ,
+                "WAYLAND_DISPLAY": "wayland-0",
+                "XDG_RUNTIME_DIR": str(run_dir),
+                "XDG_CONFIG_HOME": str(cfg_dir),
+            }
+
+            cfg = dictate.DictationConfig(
+                model_size="small",
+                language=None,
+                device="cpu",
+                compute_type="int8",
+                cpu_threads=0,
+                beam_size=2,
+            )
+            self.assertTrue(dictate._ModelPreloader(cfg)._thread.daemon)
+
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(
+                    dictate.shutil,
+                    "which",
+                    side_effect=lambda name: f"/usr/bin/{name}",
+                ),
+                mock.patch.object(
+                    dictate,
+                    "send_notification",
+                    side_effect=lambda summary, *a, **kw: notifications.append(summary),
+                ),
+                mock.patch.object(dictate, "record_audio", side_effect=fake_record_audio),
+                mock.patch.object(
+                    dictate,
+                    "copy_to_clipboard",
+                    side_effect=lambda text: copied_texts.append(text),
+                ),
+                mock.patch.object(dictate, "_resolve_cpu_threads", return_value=4),
+                mock.patch("faster_whisper.WhisperModel", FakeWhisperModel),
+                mock.patch.object(dictate, "transcribe_audio", side_effect=wrapped_transcribe),
+            ):
+                rc = dictate.run_dictation(pid_file=pid_file)
+
+            self.assertEqual(rc, 0)
+            self.assertFalse(pid_file.exists())
+
+        self.assertEqual(len(created_models), 1)
+        model_instance = created_models[0]
+        self.assertEqual(getattr(model_instance, "init_args"), ("small", "cpu", "int8", 4))
+        self.assertEqual(transcribe_kwargs, [{"model": model_instance}])
+        self.assertEqual(copied_texts, ["hello world"])
+        self.assertEqual(
+            notifications,
+            ["Listening...", "Transcribing...", "Copied to Clipboard (Ctrl+V)"],
+        )
+
+    def test_background_preload_exception_propagates_to_dictation_error(self) -> None:
+        """Re-raise background model loading exceptions and report Dictation Error."""
+        config = dictate.DictationConfig(
+            model_size="small",
+            language=None,
+            device="cpu",
+            compute_type="int8",
+            cpu_threads=2,
+            beam_size=2,
+        )
+        with mock.patch("faster_whisper.WhisperModel", side_effect=RuntimeError("model load failed")):
+            preloader = dictate.start_model_preload(config)
+            with self.assertRaisesRegex(RuntimeError, "model load failed"):
+                preloader.wait()
+
+        notifications: list[tuple[str, str]] = []
+        with tempfile.TemporaryDirectory() as tmpdir:
+            run_dir = Path(tmpdir) / "run"
+            cfg_dir = Path(tmpdir) / "cfg"
+            run_dir.mkdir()
+            pid_file = run_dir / "wayland-whisper.pid"
+
+            env = {
+                **os.environ,
+                "WAYLAND_DISPLAY": "wayland-0",
+                "XDG_RUNTIME_DIR": str(run_dir),
+                "XDG_CONFIG_HOME": str(cfg_dir),
+            }
+
+            with (
+                mock.patch.dict(os.environ, env, clear=True),
+                mock.patch.object(
+                    dictate.shutil,
+                    "which",
+                    side_effect=lambda name: f"/usr/bin/{name}",
+                ),
+                mock.patch.object(
+                    dictate,
+                    "send_notification",
+                    side_effect=lambda summary, body="", *a, **kw: notifications.append((summary, body)),
+                ),
+                mock.patch.object(
+                    dictate,
+                    "record_audio",
+                    return_value=np.zeros(1600, dtype=np.int16),
+                ),
+                mock.patch.object(dictate, "copy_to_clipboard") as mock_copy,
+                mock.patch("faster_whisper.WhisperModel", side_effect=RuntimeError("model load boom")),
+            ):
+                rc = dictate.run_dictation(pid_file=pid_file)
+
+            self.assertEqual(rc, 1)
+            mock_copy.assert_not_called()
+            self.assertFalse(pid_file.exists())
+            self.assertEqual(list(run_dir.iterdir()), [])
+            self.assertEqual(notifications[-1], ("Dictation Error", "model load boom"))
+
+    def test_run_dictation_exits_immediately_without_waiting_on_abort_or_short_audio(self) -> None:
+        """Do not join or block on background preloader when recording is aborted or too short."""
+        for scenario in ("abort_requested", "short_audio"):
+            with self.subTest(scenario=scenario):
+                preload_started = threading.Event()
+                release_loader = threading.Event()
+                preload_finished = threading.Event()
+                notifications: list[str] = []
+
+                def blocking_model(*_args: object, **_kwargs: object) -> object:
+                    preload_started.set()
+                    release_loader.wait(timeout=5.0)
+                    preload_finished.set()
+                    return object()
+
+                def fake_record_audio(state: dictate.RecorderState) -> None:
+                    self.assertTrue(preload_started.wait(timeout=2.0))
+                    if scenario == "abort_requested":
+                        state.abort_requested = True
+                    return None
+
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    run_dir = Path(tmpdir) / "run"
+                    cfg_dir = Path(tmpdir) / "cfg"
+                    run_dir.mkdir()
+                    pid_file = run_dir / "wayland-whisper.pid"
+
+                    env = {
+                        **os.environ,
+                        "WAYLAND_DISPLAY": "wayland-0",
+                        "XDG_RUNTIME_DIR": str(run_dir),
+                        "XDG_CONFIG_HOME": str(cfg_dir),
+                    }
+
+                    with (
+                        mock.patch.dict(os.environ, env, clear=True),
+                        mock.patch.object(
+                            dictate.shutil,
+                            "which",
+                            side_effect=lambda name: f"/usr/bin/{name}",
+                        ),
+                        mock.patch.object(
+                            dictate,
+                            "send_notification",
+                            side_effect=lambda summary, *a, **kw: notifications.append(summary),
+                        ),
+                        mock.patch.object(dictate, "record_audio", side_effect=fake_record_audio),
+                        mock.patch.object(dictate, "transcribe_audio") as mock_transcribe,
+                        mock.patch("faster_whisper.WhisperModel", side_effect=blocking_model),
+                    ):
+                        try:
+                            t0 = time.monotonic()
+                            rc = dictate.run_dictation(pid_file=pid_file)
+                            elapsed = time.monotonic() - t0
+
+                            self.assertEqual(rc, 0)
+                            self.assertLess(elapsed, 0.5)
+                            self.assertTrue(preload_started.is_set())
+                            self.assertFalse(preload_finished.is_set())
+                            mock_transcribe.assert_not_called()
+                            self.assertFalse(pid_file.exists())
+                            if scenario == "short_audio":
+                                self.assertEqual(
+                                    notifications,
+                                    ["Listening...", "No audio recorded"],
+                                )
+                            else:
+                                self.assertEqual(notifications, ["Listening..."])
+                        finally:
+                            release_loader.set()
+                            preload_finished.wait(timeout=2.0)
 
 
 if __name__ == "__main__":
